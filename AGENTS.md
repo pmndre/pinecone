@@ -54,7 +54,9 @@ Never print `internal-key.txt`, `tokens.json` or `.env`, and never copy them int
 ## Conventions
 
 - **One file for each service.** The scheduler is one file and the media server is one file. Keep it so.
-- **A default over a required setting.** A new setting gets a value that works when it is left out.
+- **A default over a required setting.** A new setting gets a value that works when it is left out. The one
+  exception is what a model tells its clients (`use`, and for chat `context`, `input`, `thinking`): nobody can
+  guess it later, so a model without it is refused.
 - **Nothing model-specific in the program.** A new model is an entry under `"resources"`, a new tool an entry
   under `"tools"`. A server that a model needs but does not bring belongs in the user's `services/`, not here.
   What should ship for everyone goes into `config.example.json`, and only if it runs with the servers the
@@ -79,6 +81,13 @@ Never print `internal-key.txt`, `tokens.json` or `.env`, and never copy them int
   lists the tools and names any that was left out, with the reason. Do not add tools to `server.py`.
 - **Add or change a model:** edit `"resources"` in `~/.pinecone/config.json` and save. The scheduler reloads it by itself.
   Check the result with `GET /scheduler/status`: `config.error` is null when the file was accepted.
+- **File what clients need with every model.** A model entry must say `use` (`chat`, `embedding`, `decision`)
+  and, for chat, `context`, `input` and `thinking` (docs/configuration.md, "What clients are told"). Find them
+  out while you set the model up, do not guess: `context` from the start command (llama.cpp: `-c` divided by
+  `-np`), `input` from whether it has a vision projector (`--mmproj`) and reads pictures in a test,
+  `thinking` from the chat template (the levels it names, and whether it reads `reasoning_effort` or a template
+  argument; ask it the same question at each level and compare `reasoning_tokens`). The scheduler refuses an
+  entry without them. pine and other clients get them from the status; the app's For pine button passes them on.
 - **Do not restart the scheduler to apply config.** A restart stops every loaded model. If you must restart
   (code change), check `/scheduler/status` first and only do it when nothing is active or queued.
   With the launchd services: `launchctl kickstart -k gui/$UID/dev.pinecone.scheduler`.

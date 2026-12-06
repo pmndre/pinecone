@@ -38,9 +38,19 @@ the base URL, an access token as the API key, and a model name from your config.
     curl http://YOUR-MAC:8080/v1/chat/completions -H "Authorization: Bearer $PINECONE_TOKEN" \
       -H "Content-Type: application/json" -d '{"model": "small", "messages": [{"role": "user", "content": "Hello"}]}'
 
-`examples/pine-models.json` is a provider entry for [pine](https://github.com/pmndre/pine): put it into
-pine's `models.json`, set the address, and put the token into pine's `.env` as `PINECONE_TOKEN`.
-For the media tools, add the Media address as an MCP server with the header `Authorization: Bearer <token>`.
+## pine
+
+The app's **For pine** button, under Endpoints, copies instructions for a [pine](https://github.com/pmndre/pine)
+agent: a provider for pine's `models.json` with every chat model (context, pictures and thinking levels, from
+what each model's entry says; see [Configuration](configuration.md#what-clients-are-told)), the media server as
+an MCP server for `pine.json`, and what to do with the decision and embedding models. Paste it into a
+conversation with pine's main agent. The token is not in it: make one in Settings and put it into pine's
+`.env` as `PINECONE_TOKEN`. `Pinecone --pine` prints the same text.
+
+pine takes an MCP server over plain http only on its own computer. A pine on another computer needs an https
+address in front of the media server.
+
+`examples/pine-models.json` shows the shape of one model's entry.
 
 ## Talking to a voice service
 

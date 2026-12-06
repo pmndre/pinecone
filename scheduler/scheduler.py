@@ -143,6 +143,69 @@ def write_file(path, text, private=False):
 LAUNCH_KEYS = ("cmd", "cwd", "port", "health", "start_timeout_s", "keep_cache")
 
 
+USES = ("chat", "embedding", "decision")
+INPUTS = ("text", "image", "audio", "video")
+LEVELS = ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max")  # what a template may take, lowest first
+TEMPLATE_VALUES = ("effort", "enabled", "budget")  # what a chat template argument can be given
+
+
+def check_model(n, c):
+    """A model must say what clients need to use it, as its own entry: what it is for, and for a chat model the tokens
+    one request may use, what it reads and how it thinks. Nothing is guessed from the start command."""
+    def missing(key, what):
+        raise ValueError(f'{n}: "{key}" is missing: {what}. Every model must say what clients need (docs/configuration.md, "What clients are told")')
+    if "use" not in c:
+        missing("use", '"chat", "embedding" or "decision"')
+    if c["use"] not in USES:
+        raise ValueError(f'{n}: "use" must be "chat", "embedding" or "decision"')
+    whole = lambda v: isinstance(v, int) and not isinstance(v, bool)
+    if "context" in c and not (whole(c["context"]) and c["context"] >= 512):
+        raise ValueError(f'{n}: "context" must be a whole number of tokens, at least 512')
+    if "max_output" in c and not (whole(c["max_output"]) and c["max_output"] >= 1):
+        raise ValueError(f'{n}: "max_output" must be a whole number of tokens')
+    if "input" in c and not (isinstance(c["input"], list) and "text" in c["input"] and all(i in INPUTS for i in c["input"])
+                             and len(set(c["input"])) == len(c["input"])):
+        raise ValueError(f'{n}: "input" must be a list of {", ".join(INPUTS)}, with "text" in it')
+    if "thinking" in c:
+        check_thinking(n, c["thinking"])
+    if c["use"] == "chat":
+        for key, what in (("context", "the tokens one request may use (llama.cpp: -c divided by -np)"),
+                          ("input", '["text"], or ["text", "image"] for a model that reads pictures'),
+                          ("thinking", 'false, or {"levels": [...], "via": ...}')):
+            if key not in c:
+                missing(key, what)
+
+
+def check_thinking(n, t):
+    """false: it does not think. true: it thinks and cannot be told how much. Else {"levels", "via"}: the levels it
+    tells apart, and how a request names one: the field "reasoning_effort", or arguments of its chat template."""
+    if isinstance(t, bool):
+        return
+    bad = lambda why: ValueError(f'{n}: "thinking" {why} (docs/configuration.md, "What clients are told")')
+    if not isinstance(t, dict) or set(t) != {"levels", "via"}:
+        raise bad('must be false, true, or {"levels": [...], "via": ...}')
+    lv = t["levels"]
+    if not (isinstance(lv, list) and lv and all(x in LEVELS for x in lv) and len(set(lv)) == len(lv)
+            and any(x not in ("none", "off") for x in lv)):
+        raise bad(f'"levels" must list the levels it tells apart, from {", ".join(LEVELS)}')
+    via = t["via"]
+    if via == "reasoning_effort":
+        return
+    if not (isinstance(via, dict) and via and all(isinstance(k, str) and k and v in TEMPLATE_VALUES for k, v in via.items())
+            and "effort" in via.values()):
+        raise bad('"via" must be "reasoning_effort", or the chat template\'s arguments, each given "effort", "enabled" or '
+                  '"budget", one of them "effort" (for example {"reasoning_effort": "effort"})')
+
+
+def told(cfg):
+    """What clients are told about a model (checked by check_model)."""
+    out = {"use": cfg["use"], "context": cfg.get("context"), "input": cfg.get("input", ["text"]),
+           "thinking": cfg.get("thinking", False)}
+    if out["context"]:
+        out["max_output"] = cfg.get("max_output", min(8192, out["context"] // 2))
+    return out
+
+
 RAM_TOTAL_GB = round(psutil.virtual_memory().total / 2 ** 30, 1)
 MIN_RESERVE_GB = 4
 GPU_LIMIT_HELPER = "/usr/local/sbin/pinecone-gpu-limit"  # installed by install-gpu-limit.sh; sets iogpu.wired_limit_mb
@@ -226,6 +289,8 @@ def check_config(cfg):
             raise ValueError(f'{n}: "port" must be a whole number')
         if not isinstance(c.get("cmd"), list) or not c["cmd"] or not all(isinstance(a, str) for a in c["cmd"]):
             raise ValueError(f'{n}: "cmd" must be a list of strings')
+        if c.get("type", c.get("kind", "llm")) == "llm":
+            check_model(n, c)
         if c["port"] in ports:
             raise ValueError(f"{n} and {ports[c['port']]} use the same port {c['port']}")
         ports[c["port"]] = n
@@ -264,6 +329,7 @@ class Res:
         self.min_res = cfg.get("min_residency_s", 60)
         self.idle_stop = cfg.get("idle_stop_s")
         self.keep_cache = cfg.get("keep_cache", False)
+        self.told = told(cfg) if self.kind == "llm" else None
 
     def apply(self, cfg):
         """Take a new config. Returns True when part of it has to wait for the next load."""
@@ -865,6 +931,7 @@ class Scheduler:
                     "idle_s": int(now - r.last_used) if r.state == "ready" and r.active == 0 else None,
                     "loaded_s": int(now - r.loaded_at) if r.state == "ready" else None,
                     "keep_alive_s": r.keep, "idle_stop_s": r.idle_stop, "draining": r.draining, "error": r.error,
+                    **({"model": r.told} if r.told else {}),
                 } for n, r in self.res.items()},
             "host": {"interval_s": 2, "ram_total_gb": RAM_TOTAL_GB, "cpu_pct": [h[0] for h in self.host],
                      "gpu_pct": [h[1] for h in self.host], "ram_used_gb": [h[2] for h in self.host]},
@@ -991,7 +1058,7 @@ async def proxy(request, r, body, stream):
 async def models(request):
     sched = request.app["sched"]
     data = [{"id": n, "object": "model", "owned_by": "local", "created": 0,
-             "meta": {"title": r.title, "state": r.state, "memory_gb": r.mem}}
+             "meta": {"title": r.title, "state": r.state, "memory_gb": r.mem, **r.told}}
             for n, r in sched.res.items() if r.kind == "llm" and not r.retired]
     return web.json_response({"object": "list", "data": data})
 

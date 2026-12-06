@@ -38,7 +38,7 @@ of the workflow. Without them a release still happens, and the job that builds t
 
 The icon is faded while the scheduler is off and shows a dot while something is loading or working. The
 panel lists models and services with their state and memory, a memory bar split by what is loaded, what
-is waiting, CPU, GPU and memory graphs, the endpoints to give to clients (with a button to copy each),
+is waiting, CPU, GPU and memory graphs, the endpoints to give to clients (with a button to copy each, and **For pine**, which copies what a pine agent needs to set all of it up),
 and recent activity. A model or service that is loaded and idle has a button to unload it, and a mistake
 in `config.json` is shown at the top. The switch at the top starts and stops the background services
 installed by `launchd/install.sh`.

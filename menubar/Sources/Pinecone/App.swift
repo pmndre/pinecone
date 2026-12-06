@@ -17,6 +17,16 @@ enum Main {
             if let tiff = big.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) { try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: a[i + 1])) }
             return
         }
+        if a.contains("--pine") {  // `Pinecone --pine` prints what the For pine button copies, and quits
+            Task { @MainActor in
+                let m = Monitor(poll: false)
+                await m.refresh()
+                print(m.pineInstructions ?? "The scheduler did not answer.")
+                exit(m.pineInstructions == nil ? 1 : 0)
+            }
+            NSApplication.shared.run()
+            return
+        }
         guard let i = a.firstIndex(of: "--snapshot"), a.count > i + 1 else { PineconeApp.main(); return }
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
@@ -597,6 +607,16 @@ struct Overview: View {
                         }
                     } actions: {
                         Button(m.copiedURL == e.url ? "Copied" : "Copy") { m.copy(e.url) }.buttonStyle(Pine(variant: .outline, size: .sm))
+                    }
+                }
+                if let text = m.pineInstructions {  // both addresses at once, as what a pine agent writes into its config
+                    Item(outline: true) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("For pine").foregroundStyle(Theme.mutedFg).lineLimit(1)
+                            Text("Models and media tools, as setup for an agent").foregroundStyle(Theme.foreground).lineLimit(1)
+                        }
+                    } actions: {
+                        Button(m.copiedURL == text ? "Copied" : "Copy") { m.copy(text) }.buttonStyle(Pine(variant: .outline, size: .sm))
                     }
                 }
             }

@@ -39,6 +39,47 @@ Each entry in `resources` is one server the scheduler may start. Its name is wha
 | `keep_cache` | For a llama.cpp server: write what its slots have read to disk before it is stopped, and read it back when it has started again. Without it, the first message of every conversation after a reload is read from its first word. The files are in `cache/<name>/` next to the config, one per slot, and can be several GB each. The server is started with that folder as its `--slot-save-path`, so a client can keep slot files of its own there too (pine does, for conversations beyond the server's slots: `pine-*.bin`); the scheduler writes and removes only its own `slot-*.bin`. The slots are also written when the scheduler itself stops. They are read back once, and only by a server started with the same `cmd`. | `false` |
 | `keep_cache_timeout_s` | How long one slot may take to be written or read back. | `120` |
 
+A model (`"type": "llm"`) also says what clients need to use it. These are required: a model without them
+is refused like any other mistake. See the next section.
+
+| Setting | Meaning | If left out |
+|---|---|---|
+| `use` | `"chat"`, `"embedding"` or `"decision"` (a model that answers typed questions, such as a decider). | required for every model |
+| `context` | The tokens one request may use. For llama.cpp, `-c` divided by `-np`. | required for chat |
+| `input` | What it reads: `["text"]`, or `["text", "image"]` for a model that reads pictures. `"audio"` and `"video"` may be added. | required for chat |
+| `thinking` | How it thinks. See below. | required for chat |
+| `max_output` | The most tokens one answer should have. | half the context, at most 8192 |
+
+## What clients are told
+
+A client such as pine needs to know more about a model than its name: how much it can read, whether it sees
+pictures, and how to ask it to think more or less. The scheduler cannot find this out by itself, so the
+entry has to say it. Whoever adds a model (often an agent) writes it down while setting the model up, from
+the server's start command, the model's card and its chat template.
+
+`thinking` is one of these:
+
+- `false`: it does not think.
+- `true`: it thinks, and how much cannot be chosen.
+- `{"levels": [...], "via": ...}`: the levels it tells apart, lowest first, from `none`, `off`, `minimal`,
+  `low`, `medium`, `high`, `xhigh`, `max`. `none` or `off` is listed when it is how thinking is turned off.
+  `via` says how a request names the level: `"reasoning_effort"` (the OpenAI field), or the chat template's
+  arguments, each given `"effort"`, `"enabled"` or `"budget"`, as in `{"reasoning_effort": "effort"}` or
+  `{"enable_thinking": "enabled", "reasoning_effort": "effort"}`.
+
+The levels are in the chat template: look for what it does with `reasoning_effort` or a similar argument.
+A template that takes a number instead of named levels is `true`.
+
+    "qwen": {
+      "type": "llm", "title": "Qwen 27B", "use": "chat",
+      "context": 131072, "input": ["text", "image"],
+      "thinking": {"levels": ["none", "low", "medium", "xhigh"], "via": "reasoning_effort"},
+      "memory_gb": 62, "port": 8102, "cmd": ["$LLAMA_SERVER", "-m", "...", "-c", "262144", "-np", "2", "--port", "$PORT"]
+    }
+
+The status shows it under each model's `model`, and `GET /v1/models` in each model's `meta`. The app's
+**For pine** button turns it into what pine needs ([Clients](clients.md)).
+
 `cmd` is all the scheduler knows about a server. It runs the command, waits for `health` to answer on
 `port`, and sends requests there. To unload, it ends the process it started (and force-quits it if it has
 not gone after 30 seconds). There is no stop command to write.

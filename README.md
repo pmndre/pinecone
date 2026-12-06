@@ -54,7 +54,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
 The first start makes `~/.pinecone/config.json`. Put your models in, or hand the file and
-[the docs](docs/configuration.md) to your coding agent:
+[the docs](docs/configuration.md) to your coding agent. Every model says what clients need to use it
+(`use`, `context`, `input`, `thinking`); the scheduler refuses one that does not:
 
 ```json
 {
@@ -62,9 +63,13 @@ The first start makes `~/.pinecone/config.json`. Put your models in, or hand the
   "resources": {
     "gemma": {
       "title": "Gemma 3 27B",
+      "use": "chat",
+      "context": 32768,
+      "input": ["text"],
+      "thinking": false,
       "memory_gb": 30,
       "port": 8101,
-      "cmd": ["$LLAMA_SERVER", "-m", "$MODELS/gemma-3-27b.gguf", "--port", "$PORT"]
+      "cmd": ["$LLAMA_SERVER", "-m", "$MODELS/gemma-3-27b.gguf", "-c", "32768", "--port", "$PORT"]
     }
   }
 }

@@ -4,6 +4,10 @@
     "small": {
       "type": "llm",
       "title": "A small chat model",
+      "use": "chat",
+      "context": 16384,
+      "input": ["text"],
+      "thinking": false,
       "memory_gb": 8,
       "port": 8101,
       "cmd": [
