@@ -124,7 +124,13 @@ What running models on a Mac taught us. None of it is about one model; the numbe
 - **Also pass** `--no-hf-cache`, `--memory-guard-gb` equal to `memory_gb`, and
   `--paged-ssd-cache-dir $CONFIG_DIR/cache/<name>` with `--paged-ssd-cache-max-size`. That is oMLX's own store
   of what was read; it does what `keep_cache` does for llama.cpp.
-- **`/health` answers 503 until the pinned model is loaded**, and the scheduler waits for that.
+- **`/health` answers 503 while the pinned model loads**, and the scheduler waits for that. A load that
+  fails is not caught: `/health` then answers OK, the scheduler reports the entry ready, and requests get
+  409. Read the server's log after adding an entry. oMLX remembers the failure until the entry is unloaded.
+- **A model that brings its own code** (`auto_map` in its configs, `*.py` next to the weights) loads only
+  with `"trust_remote_code": true` in that model's `model_settings.json`. Read the code first: the flag runs
+  it unsandboxed. `transformers` imports every package the code names, even one only another server
+  uses, so the entry's environment may need extra packages.
 - **Memory for macOS:** oMLX warns when the GPU limit leaves macOS less than about 12.8 GB, because a large
   load can then get the process killed. A `system_reserve_gb` of 8 is below that; 12 or 13 is safer.
 
