@@ -28,12 +28,12 @@ def chevron_path(x, y, kind):
 
 
 def shapes(word, x0, y0, fill):
-    out = [f'<rect x="{x0 + c * U}" y="{y0 + r * U}" width="{S}" height="{S}" fill="{fill}"/>' for c, r in MARK]
+    out = [f'<rect x="{x0 + c * U}" y="{y0 + r * U}" width="{S}" height="{S}" fill="{fill}" fill-opacity="0.33"/>' for c, r in MARK]
     out.append(f'<path fill-rule="evenodd" clip-rule="evenodd" d="{chevron_path(x0 + U, y0, "tr")}" fill="{fill}"/>')
     x = x0 + 3 * U - G + SEP
     for ch in word[1:]:
         cols, squares, chev = LETTERS[ch]
-        out += [f'<rect x="{x + c * U}" y="{y0 + r * U}" width="{S}" height="{S}" fill="{fill}"/>' for c, r in squares]
+        out += [f'<rect x="{x + c * U}" y="{y0 + r * U}" width="{S}" height="{S}" fill="{fill}" fill-opacity="0.33"/>' for c, r in squares]
         if chev:
             cx, cy, kind = chev
             out.append(f'<path fill-rule="evenodd" clip-rule="evenodd" d="{chevron_path(x + cx * U, y0 + cy * U, kind)}" fill="{fill}"/>')
