@@ -11,7 +11,7 @@ MARK = [(1, 2), (1, 1), (0, 1)]   # the three loose squares of the pmndrs mark; 
 # Each letter: (width in columns, loose squares as (col, row), optional chevron (col, row, corner))
 # corner: "tr" (top-right), "bl" (bottom-left) inside a 2x2 (520x520) cell box.
 LETTERS = {
-    "I": (1, [(0, 1), (0, 2)], None),
+    "I": (2, [(1, 0)], (0, 1, "tr")),
     "N": (3, [(0, 1), (0, 2), (2, 2)], (1, 0, "tr")),
     "E": (3, [(1, 0), (2, 0), (1, 1), (2, 2)], (0, 1, "bl")),
     "C": (3, [(1, 0), (2, 0), (2, 2)], (0, 1, "bl")),
