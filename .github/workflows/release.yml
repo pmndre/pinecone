@@ -1,8 +1,8 @@
 name: Release
 
 # Every push to main is a release, as in pine: its tests are run, it gets the next version, a tag and a
-# GitHub release, and Pinecone.app is attached to it as a disk image, one app for both kinds of Mac
-# (Pinecone-<version>.dmg).
+# GitHub release, and a self-contained Pinecone.app (menu bar UI, scheduler, media server and standalone
+# Python runtimes for both kinds of Mac) is attached to it as a disk image (Pinecone-<version>.dmg).
 #
 # The version follows from the commits since the last release: the patch number goes up, unless one of
 # them says [minor] or [major] in its subject, which raises that number instead. The first release is
@@ -159,6 +159,9 @@ jobs:
             echo "::error::The newest Xcode on this runner has the macOS $sdk SDK; Pinecone needs 15 or newer."
             exit 1
           fi
+      - if: steps.signing.outputs.ready == 'true'
+        name: Ensure uv is installed
+        run: command -v uv >/dev/null || brew install uv
       - if: steps.signing.outputs.ready == 'true'
         name: Pack, sign and notarise
         run: menubar/pack.sh "$VERSION"

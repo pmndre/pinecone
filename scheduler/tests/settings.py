@@ -111,5 +111,11 @@ async def main():
                       f"before={before} after={after} mapped_mb={mapped_mb:.1f}")
             finally:
                 mc.close(); m2.close(); m1.close()
+    # Two services starting together on a fresh PINECONE_HOME must create config.json and .env atomically.
+    fresh = Path(tempfile.mkdtemp()) / "home"
+    code = f"import json, sys; sys.path.insert(0, {str(HERE.parent.parent)!r}); from envfile import config_path; p = config_path(['x']); json.loads(p.read_text()); assert (p.parent / '.env').exists()"
+    env = {**os.environ, "PINECONE_HOME": str(fresh)}
+    procs = [subprocess.Popen([sys.executable, "-c", code], env=env, stderr=subprocess.DEVNULL) for _ in range(4)]
+    check("concurrent first start makes valid config.json and .env", all(pr.wait() == 0 for pr in procs) and (fresh / "config.json").exists() and (fresh / ".env").exists())
     print("ALL PASS" if ok else "SOME FAILED"); sys.exit(0 if ok else 1)
 asyncio.run(main())
