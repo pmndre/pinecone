@@ -32,6 +32,7 @@ import os
 import secrets
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -53,33 +54,70 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
 
 
 _libproc = None
+_REGION_FMT = "<IIIIQIIIIIIIIIIIIIIQQ"  # struct proc_regioninfo (96 bytes)
+_REGION_PATH_INFO = 8                   # PROC_PIDREGIONPATHINFO
+_REGION_PATH_OFFSET = 248               # offsetof(proc_regionwithpathinfo, prp_vip.vip_path)
+_REGION_BUF_SIZE = 2048                 # >= sizeof(proc_regionwithpathinfo) (1272)
+_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+
+def _load_libproc():
+    global _libproc
+    if _libproc is None:
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        _libproc = lib
+    return _libproc
+
+
+def _clean_mapped_file_bytes(lib, pid, seen):
+    """Resident bytes of clean read-only mapped files (e.g. mmap'd weights whose CPU PTEs aged out of RSS)."""
+    buf = ctypes.create_string_buffer(_REGION_BUF_SIZE)
+    addr = 0
+    while True:
+        rc = lib.proc_pidinfo(pid, _REGION_PATH_INFO, addr, buf, _REGION_BUF_SIZE)
+        if rc < _REGION_PATH_OFFSET:
+            break
+        fields = struct.unpack_from(_REGION_FMT, buf.raw, 0)
+        prot, utag, pres, pdirt, objid, raddr, rsize = fields[0], fields[7], fields[8], fields[11], fields[17], fields[19], fields[20]
+        # Skip writable/executable regions (already in phys_footprint or shared code), dirty pages (already in
+        # phys_footprint), VM-tagged allocations, non-resident regions (unfaulted mmaps), and nameless dyld cache.
+        if not (prot & 6) and pdirt == 0 and utag == 0 and pres > 0 and buf.raw[_REGION_PATH_OFFSET] != 0:
+            res = min(pres * _PAGE_SIZE, rsize)
+            if res > seen.get(objid, 0):
+                seen[objid] = res
+        nxt = raddr + rsize
+        if nxt <= addr:
+            break
+        addr = nxt
 
 
 def footprint_gb(pid):
-    """Memory a process and its children really hold (macOS physical footprint, else RSS)."""
-    global _libproc
-    total = 0
+    """Memory a process and its children really hold (macOS physical footprint + resident mapped files, else RSS)."""
+    fp_total = 0
+    rss_total = 0
+    seen_files = {}
     try:
         procs = [psutil.Process(pid)]
         procs += procs[0].children(recursive=True)
     except psutil.Error:
         return None
     for p in procs:
-        size = 0
         if sys.platform == "darwin":
             try:
-                if _libproc is None:
-                    _libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+                lib = _load_libproc()
                 buf = ctypes.create_string_buffer(1024)
-                if _libproc.proc_pid_rusage(p.pid, 2, buf) == 0:  # RUSAGE_INFO_V2: ri_phys_footprint
-                    size = int.from_bytes(buf.raw[72:80], "little")
+                if lib.proc_pid_rusage(p.pid, 2, buf) == 0:  # RUSAGE_INFO_V2: ri_phys_footprint
+                    fp_total += int.from_bytes(buf.raw[72:80], "little")
+                _clean_mapped_file_bytes(lib, p.pid, seen_files)
             except OSError:
                 pass
         try:
-            size = max(size, p.memory_info().rss)
+            rss_total += p.memory_info().rss
         except psutil.Error:
             pass
-        total += size
+    total = max(fp_total + sum(seen_files.values()), rss_total)
     return round(total / 2 ** 30, 1)
 
 
@@ -865,7 +903,13 @@ class Scheduler:
                 vm = psutil.virtual_memory()
                 self.host.append((round(psutil.cpu_percent(None)), await gpu_percent(), round((vm.total - vm.available) / 2 ** 30, 1)))
                 for r in list(self.res.values()):
-                    r.actual = footprint_gb(r.proc.pid) if r.proc is not None and r.proc.returncode is None else None
+                    proc = r.proc
+                    if proc is None or proc.returncode is not None:
+                        r.actual = None
+                    elif r.actual is None or r.state == "starting" or n % 5 == 0:
+                        val = await asyncio.to_thread(footprint_gb, proc.pid)
+                        if r.proc is proc and proc.returncode is None:
+                            r.actual = val
                 if n % 5 == 0:
                     self.gpu_now = await asyncio.to_thread(self.gpu_limit_now)
                 n += 1
