@@ -15,10 +15,11 @@ Pinecone.app shows what the scheduler is doing and holds the settings that are y
   </picture>
 </p>
 
-    menubar/build.sh                                   # needs only the Xcode Command Line Tools
+    menubar/build.sh                                   # self-contained for this Mac (needs uv; --thin skips bundling)
     cp -R menubar/build/Pinecone.app /Applications/
 
-Or take `Pinecone-<version>.dmg` from a release on GitHub. It needs macOS 15 or later.
+Or take `Pinecone-<version>.dmg` from a release on GitHub. It is self-contained (menu bar UI, scheduler, media
+server and standalone Python runtimes for Apple silicon and Intel) and needs macOS 15 or later.
 
 ## Releases
 
@@ -28,20 +29,28 @@ unless a commit since the last release says `[minor]` or `[major]` in its subjec
 commit says `[skip release]` in its subject releases nothing. Work goes to `next`, the default branch, and reaches `main`
 when it is to be released.
 
-`menubar/pack.sh <version>` makes the disk image: one app for both kinds of Mac (it needs Xcode, for the
-two architectures). With the signing secrets in its environment it signs the app with a Developer ID and
-the hardened runtime, has Apple notarise the app and then the disk image, staples both, and checks them
-as another Mac would (`spctl`). Without them it signs ad hoc, for trying on this Mac only. The workflow
-reads the secrets from an environment named `release` that only `main` may use; they are pine's five
-(`CSC_LINK`, `CSC_KEY_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`), described at the top
-of the workflow. Without them a release still happens, and the job that builds the app says it built none.
+`menubar/pack.sh <version>` makes the self-contained disk image: one app for both kinds of Mac, bundling the
+scheduler, media server and standalone Python runtimes via `menubar/bundle-backend.sh`. It needs Xcode (for
+the two architectures) and `uv` (to fetch standalone Python and wheels for both). With the signing secrets in
+its environment it signs every bundled library and Python binary from the inside out with a Developer ID and
+the hardened runtime, has Apple notarise the app and then the disk image, staples both, and checks them as
+another Mac would (`spctl`). Without them it signs ad hoc, for trying on this Mac only. The workflow reads
+the secrets from an environment named `release` that only `main` may use; they are pine's five (`CSC_LINK`,
+`CSC_KEY_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`), described at the top of the
+workflow. Without them a release still happens, and the job that builds the app says it built none.
 
-The icon is faded while the scheduler is off and shows a dot while something is loading or working. The
-panel lists models and services with their state and memory, a memory bar split by what is loaded, what
-is waiting, CPU, GPU and memory graphs, the endpoints to give to clients (with a button to copy each),
+The menu bar icon is Pinecone's lower-left chevron on the 3×3 pmndre grid. It fades when the scheduler is off,
+shows a dim inner square when something is loaded and idle, a solid inner square while working, a top-right
+square while swapping or queued, and an exclamation mark on the right column when something needs attention
+(config error, GPU limit, failed model or tool, or missing token). Settings, This app, "Menu bar icon" switches
+between Monochrome (the default, a macOS template image) and Accent (using Theme colours when active or in
+error). The panel lists models and services with their state and memory, a memory bar split by what is loaded,
+what is waiting, CPU, GPU and memory graphs, the endpoints to give to clients (with a button to copy each, and **For pine**, which copies what a pine agent needs to set all of it up),
 and recent activity. A model or service that is loaded and idle has a button to unload it, and a mistake
-in `config.json` is shown at the top. The switch at the top starts and stops the background services
-installed by `launchd/install.sh`.
+in `config.json` is shown at the top. The switch at the top starts and stops the background services. In a
+bundled `Pinecone.app`, turning it on installs or updates the two `launchd` plists in `~/Library/LaunchAgents/`
+pointing into the app (updating them automatically if the app was moved, while leaving an existing working
+checkout from `launchd/install.sh` alone).
 
 Models and services are two lists, each under a line that folds it away with a click, as pine's side bar
 has an agent and its conversations. A model or service that is loading, unloading or answering a request
@@ -62,7 +71,7 @@ Settings hold what is the user's to decide on this Mac: the memory split and whe
 GPU memory limit, whether and where other devices reach it and on which port, how long a request waits
 before it goes first, access tokens, for each model and service its planned memory and how long it stays
 loaded, and for the media tools their address for other devices and after how many days results are
-deleted. It also lists the tools, with any that were left out and why, and has "Open at login" and "Appearance". Save sends
+deleted. It also lists the tools, with any that were left out and why, and has "Open at login", "Appearance" and "Menu bar icon". Save sends
 what changed to the scheduler, which writes it into `config.json` and applies it; reachability and port
 take effect when the scheduler is started again, the media address when the media server is. What sets a model or a tool up (start commands, paths, ports, model
 files, the tools themselves) is not in Settings: that is edited in the file, by you or by an AI agent.
@@ -75,4 +84,4 @@ token and shows status only; unloading an idle model still works.
 design changes without clicking through the app. It needs a running scheduler to have something to show;
 `-serverURL http://127.0.0.1:PORT` points it at another one for this run only, without changing the app's
 preferences. A picture shows the lists unfolded.
-`Pinecone --icon out.png` draws the three states of the menu bar icon.
+`Pinecone --icon out.png` draws all seven states of the menu bar icon in both Monochrome and Accent styles on light and dark bars.

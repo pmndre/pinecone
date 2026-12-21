@@ -41,6 +41,8 @@ func number(_ s: String) -> Double? { Double(s.trimmingCharacters(in: .whitespac
 struct TokenInfo: Decodable, Identifiable { let id: String; let name: String; let last_used_ago_s: Int? }
 struct TokenList: Decodable { let tokens: [TokenInfo] }
 
+enum BarState: CaseIterable { case off, idle, loaded, swapping, working, waiting, error }
+
 struct Status: Decodable {
     let admin: Bool?
     let config: ConfigInfo?
@@ -84,8 +86,14 @@ final class Monitor: ObservableObject {
     @Published var appearance = UserDefaults.standard.string(forKey: "appearance") ?? "system" {
         didSet { UserDefaults.standard.set(appearance, forKey: "appearance"); applyAppearance() }
     }
+    /// The menu bar icon: "mono" (template, default) or "color" (pmndre accents when active or in error).
+    @Published var iconStyle = UserDefaults.standard.string(forKey: "iconStyle") ?? "mono" {
+        didSet { UserDefaults.standard.set(iconStyle, forKey: "iconStyle") }
+    }
 
     @Published var status: Status?
+    /// The same status as it came, for what is passed on to clients as it is (a model's "model").
+    private var raw: [String: Any] = [:]
     @Published var online = false
     @Published var problem = ""
     @Published var serviceBusy = false
@@ -184,6 +192,20 @@ final class Monitor: ObservableObject {
 
     var hasKeychainKey: Bool { !keychainKey.isEmpty }
     var working: Bool { status?.resources.values.contains { $0.active > 0 || $0.state == "starting" || $0.state == "stopping" } ?? false }
+    var barState: BarState {
+        if unauthorized { return .error }
+        guard online, let s = status else { return .off }
+        let hasError = s.config?.error != nil
+            || s.gpu_limit?.error != nil
+            || s.resources.values.contains { $0.error != nil }
+            || (s.endpoints ?? []).contains { !($0.tool_errors ?? [:]).isEmpty }
+        if hasError { return .error }
+        if !s.queue.isEmpty { return .waiting }
+        if s.resources.values.contains(where: { $0.state == "starting" || $0.state == "stopping" || $0.draining }) { return .swapping }
+        if s.resources.values.contains(where: { $0.active > 0 }) { return .working }
+        if s.resources.values.contains(where: { $0.state == "ready" }) || s.in_memory_gb > 0 { return .loaded }
+        return .idle
+    }
     var resources: [Resource] {
         (status?.resources ?? [:]).map { var r = $0.value; r.name = $0.key; return r }
             .sorted { ($0.kind, $0.name) < ($1.kind, $1.name) }
@@ -196,6 +218,110 @@ final class Monitor: ObservableObject {
         NSPasteboard.general.setString(url, forType: .string)
         copiedURL = url
     }
+    // ---- pine ----
+    // What a pine agent needs to use this scheduler: its chat models as a provider of pine's models.json, and the media
+    // server as an MCP server of pine.json. Everything comes from the status: each model's "model" is what its entry in
+    // the config says clients need (the scheduler refuses a model without it).
+
+    /// The instructions, or nil while the scheduler has not answered.
+    var pineInstructions: String? {
+        guard online, let s = status, let res = raw["resources"] as? [String: Any],
+              let models = s.endpoints?.first(where: { $0.tools == nil && $0.name.hasPrefix("Models") })?.url else { return nil }
+        var chat: [[String: Any]] = [], other: [String] = []
+        for name in res.keys.sorted() {
+            guard let r = res[name] as? [String: Any], r["retired"] as? Bool != true, let info = r["model"] as? [String: Any] else { continue }
+            switch info["use"] as? String {
+            case "chat": chat.append(pineModel(name, title: r["title"] as? String ?? name, info))
+            case "decision": other.append("\(name) is a decision model: add it with add_decision_model, \"server\" set to this provider's name and \"model\" to \(name).")
+            case let use?: other.append("\(name) is for \(use), not for chat: leave it out.")
+            default: break
+            }
+        }
+        let provider: [String: Any] = ["name": "Pinecone (\(URL(string: models)?.host ?? hostLabel))", "baseUrl": models,
+                                       "api": "openai-completions", "apiKey": "$PINECONE_TOKEN", "models": chat]
+        var text = """
+        Set up Pinecone in pine: the model scheduler at \(hostLabel), with its chat models and its media tools. \
+        Show your owner each change and wait for their yes.
+
+        1. Models. Put this provider into models.json under "providers". If a provider there already has the address \
+        \(models), change that one instead and keep its name, so the agents that use its models keep working.
+
+        \(pineJSON(["pinecone": provider]))
+        """
+        if !other.isEmpty { text += "\n\n" + other.joined(separator: "\n") }
+        var step = 2
+        if let media = s.endpoints?.first(where: { $0.tools != nil }) {
+            let server: [String: Any] = ["url": media.url, "headers": ["Authorization": "Bearer ${PINECONE_TOKEN}"],
+                                         "description": "Media tools on Pinecone: pictures, speech, music and sound, made on the owner's Mac",
+                                         "timeout": 600]
+            text += """
+
+
+            2. Media tools. Put this server into pine.json under "mcp" (a long job can take minutes, hence the timeout):
+
+            \(pineJSON(["pinecone": server]))
+            """
+            if let u = URL(string: media.url), u.scheme == "http", !["127.0.0.1", "localhost", "::1"].contains(u.host ?? "") {
+                text += "\n\npine takes an MCP server over plain http only on its own computer. If pine runs on another one, this address needs https in front of it."
+            }
+            step = 3
+        }
+        text += """
+
+
+        \(step). The token. Both use PINECONE_TOKEN from pine's .env. Do not make one up, and do not ask for it in the chat: \
+        your owner makes an access token in the Pinecone app (Settings) and puts it into .env as PINECONE_TOKEN.
+
+        Then run pine check. pine reads models.json again by itself; pine.json takes effect when pine starts again.
+        """
+        return text
+    }
+
+    /// One model as pine's models.json has it.
+    private func pineModel(_ id: String, title: String, _ info: [String: Any]) -> [String: Any] {
+        var m: [String: Any] = ["id": id, "name": title, "cost": ["input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0]]
+        if let c = info["context"] as? Int { m["contextWindow"] = c }
+        if let o = info["max_output"] as? Int { m["maxTokens"] = o }
+        m["input"] = ((info["input"] as? [String]) ?? ["text"]).filter { $0 == "text" || $0 == "image" }  // what pine can send
+        var compat: [String: Any] = ["supportsStore": false, "supportsDeveloperRole": false, "maxTokensField": "max_tokens",
+                                     "supportsReasoningEffort": false]
+        if let t = info["thinking"] as? [String: Any], let levels = t["levels"] as? [String] {
+            m["reasoning"] = true
+            let via = t["via"]
+            m["thinkingLevelMap"] = pineLevels(levels, offByFlag: (via as? [String: String])?.values.contains("enabled") ?? false)
+            if let args = via as? [String: String] {
+                compat["thinkingFormat"] = "chat-template"
+                compat["chatTemplateKwargs"] = args.mapValues { ["$var": "thinking.\($0)"] }
+            } else {
+                compat["thinkingFormat"] = "openai"
+                compat["supportsReasoningEffort"] = true
+            }
+        } else if info["thinking"] as? Bool == true {
+            m["reasoning"] = true  // it thinks, and how much cannot be chosen
+        }
+        m["compat"] = compat
+        return m
+    }
+
+    /// What pine sends for each of its levels: the model's own level, or the next one up that it knows. "off" is the
+    /// model's way of not thinking; with none, the template's switch where it has one (nothing sent), else its lowest level.
+    private func pineLevels(_ levels: [String], offByFlag: Bool) -> [String: Any] {
+        let order = ["minimal", "low", "medium", "high", "xhigh", "max"]
+        let known = order.filter { levels.contains($0) }
+        var map: [String: Any] = [:]
+        let off: String? = levels.contains("none") ? "none" : levels.contains("off") ? "off" : offByFlag ? nil : known.first
+        map["off"] = off ?? NSNull()
+        for level in order.dropLast() {
+            if let k = known.first(where: { order.firstIndex(of: $0)! >= order.firstIndex(of: level)! }) { map[level] = k }
+        }
+        return map
+    }
+
+    private func pineJSON(_ value: Any) -> String {
+        guard let d = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else { return "{}" }
+        return String(data: d, encoding: .utf8) ?? "{}"
+    }
+
     var labels: [String] { serviceLabels.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
 
     private func request(_ path: String, body: [String: Any]? = nil) -> URLRequest? {
@@ -220,6 +346,7 @@ final class Monitor: ObservableObject {
             if code == 401 { online = false; status = nil; problem = "This scheduler wants an access token. Paste one in Settings."; return }
             guard code == 200 else { online = false; problem = "The server answered with status \(code)."; return }
             status = try JSONDecoder().decode(Status.self, from: data)
+            raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
             online = true
             problem = ""
         } catch is DecodingError {
@@ -418,26 +545,113 @@ final class Monitor: ObservableObject {
         await refresh()
     }
 
+    /// The scheduler, media server and Python runtime bundled inside Pinecone.app, when present.
+    nonisolated private static func bundledService(for label: String) -> (python: String, script: String, log: String)? {
+        #if arch(arm64)
+        let arch = "arm64"
+        #elseif arch(x86_64)
+        let arch = "x86_64"
+        #else
+        return nil
+        #endif
+        let spec: (script: String, log: String)? = switch label {
+        case "dev.pinecone.scheduler": ("scheduler/scheduler.py", "scheduler.log")
+        case "dev.pinecone.media-mcp": ("media_mcp/server.py", "media.log")
+        default: nil
+        }
+        guard let spec else { return nil }
+        let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
+        let python = contents.appendingPathComponent("Resources/runtime/\(arch)/bin/python3").path
+        let script = contents.appendingPathComponent("Resources/backend/\(spec.script)").path
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: python), fm.fileExists(atPath: script) else { return nil }
+        return (python, script, spec.log)
+    }
+
+    /// Write a LaunchAgent plist for a bundled service when none is installed, when the old one points to a
+    /// missing checkout or app, or when Pinecone.app was moved. An existing working checkout from launchd/install.sh
+    /// is left alone. Returns true when the plist file was written or updated.
+    nonisolated private static func ensureLaunchAgent(label: String, plistPath: String) -> Bool {
+        guard let bundled = bundledService(for: label) else { return false }
+        let fm = FileManager.default
+        let envHome = ProcessInfo.processInfo.environment["PINECONE_HOME"]
+        let homeDir = (envHome?.isEmpty == false ? envHome! : nil) ?? (NSHomeDirectory() + "/.pinecone")
+        let logsDir = homeDir + "/logs"
+        let wantedArgs = [bundled.python, "-B", "-s", bundled.script]
+
+        if let data = fm.contents(atPath: plistPath),
+           let dict = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
+           let args = dict["ProgramArguments"] as? [String], let exe = args.first, let script = args.last {
+            let valid = fm.isExecutableFile(atPath: exe) && fm.fileExists(atPath: script)
+            let fromApp = exe.contains(".app/Contents/")
+            let sameHome = (dict["WorkingDirectory"] as? String) == homeDir
+            if valid && (!fromApp || (args == wantedArgs && sameHome)) {
+                try? fm.createDirectory(atPath: logsDir, withIntermediateDirectories: true)
+                return false
+            }
+        }
+
+        try? fm.createDirectory(atPath: (plistPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: logsDir, withIntermediateDirectories: true)
+        var envVars = ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"]
+        if let envHome, !envHome.isEmpty { envVars["PINECONE_HOME"] = envHome }
+        let plist: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": wantedArgs,
+            "WorkingDirectory": homeDir,
+            "RunAtLoad": true,
+            "KeepAlive": true,
+            "ThrottleInterval": 15,
+            "ProcessType": "Interactive",
+            "StandardOutPath": logsDir + "/" + bundled.log,
+            "StandardErrorPath": logsDir + "/" + bundled.log,
+            "EnvironmentVariables": envVars,
+        ]
+        guard let out = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) else { return false }
+        do {
+            try out.write(to: URL(fileURLWithPath: plistPath), options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    nonisolated private static func launchctl(_ args: [String]) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run(); p.waitUntilExit(); return p.terminationStatus } catch { return -1 }
+    }
+
     /// Start or stop the launchd services (see serviceLabels).
     func setServices(running: Bool) async {
+        guard isLocal else { return }
         serviceBusy = true
+        if running { found = nil }
         let uid = getuid()
         let labels = self.labels
         await Task.detached {
             for label in labels {
                 let plist = NSHomeDirectory() + "/Library/LaunchAgents/\(label).plist"
-                let args = running ? ["bootstrap", "gui/\(uid)", plist] : ["bootout", "gui/\(uid)/\(label)"]
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-                p.arguments = args
-                p.standardOutput = FileHandle.nullDevice
-                p.standardError = FileHandle.nullDevice
-                try? p.run()
-                p.waitUntilExit()
+                if running {
+                    let rewrote = Self.ensureLaunchAgent(label: label, plistPath: plist)
+                    if rewrote { _ = Self.launchctl(["bootout", "gui/\(uid)/\(label)"]) }
+                    if Self.launchctl(["bootstrap", "gui/\(uid)", plist]) != 0 {
+                        _ = Self.launchctl(["kickstart", "-k", "gui/\(uid)/\(label)"])
+                    }
+                } else {
+                    _ = Self.launchctl(["bootout", "gui/\(uid)/\(label)"])
+                }
             }
         }.value
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
-        await refresh()
+        let attempts = running ? 20 : 10
+        for _ in 0..<attempts {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            await refresh()
+            if online == running { break }
+        }
         serviceBusy = false
     }
 }

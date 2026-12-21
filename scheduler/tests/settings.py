@@ -1,9 +1,11 @@
 """Settings test: system reserve, reading and saving the config, access tokens, what needs a key, leases with a bad
 lifetime, announced endpoints, and the GPU limit report. Starts its own scheduler on port 18080."""
-import asyncio, json, subprocess, sys, tempfile
+import asyncio, json, mmap, os, subprocess, sys, tempfile
 from pathlib import Path
 import aiohttp, psutil
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import scheduler as sched_mod
 B = "http://127.0.0.1:18080"; H = {"Authorization": "Bearer test-key"}
 TOTAL = round(psutil.virtual_memory().total / 2 ** 30, 1)
 # Two reserves this Mac allows (the scheduler takes 4 GB to half its memory): 10 and 12 where they fit, less on a
@@ -86,5 +88,34 @@ async def main():
                 check("missing helper is reported, not fatal", st == 200 and j["gpu_limit"]["managed"] and "install-gpu-limit.sh" in (j["gpu_limit"]["error"] or ""), str(j["gpu_limit"]))
     finally:
         p.terminate(); p.wait()
+    if sys.platform == "darwin":
+        # Clean read-only mapped files that are resident count toward footprint_gb (deduped if mapped twice),
+        # while unfaulted mappings (e.g. a large streaming table) do not.
+        size = 192 * 1024 * 1024
+        page = os.sysconf("SC_PAGE_SIZE")
+        with tempfile.NamedTemporaryFile() as hot, tempfile.NamedTemporaryFile() as cold:
+            hot.write(b"\x5a" * size); hot.flush()
+            cold.truncate(256 * 1024 * 1024); cold.flush()
+            before = sched_mod.footprint_gb(os.getpid())
+            m1 = mmap.mmap(hot.fileno(), 0, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
+            m2 = mmap.mmap(hot.fileno(), 0, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
+            mc = mmap.mmap(cold.fileno(), 0, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
+            try:
+                _ = sum(m1[i] for i in range(0, size, page))
+                after = sched_mod.footprint_gb(os.getpid())
+                seen = {}
+                sched_mod._clean_mapped_file_bytes(sched_mod._load_libproc(), os.getpid(), seen)
+                mapped_mb = sum(seen.values()) / 1048576
+                check("resident read-only mmap counts once and unfaulted mmap stays out",
+                      after is not None and before is not None and after - before >= 0.15 and 180 <= mapped_mb <= 260,
+                      f"before={before} after={after} mapped_mb={mapped_mb:.1f}")
+            finally:
+                mc.close(); m2.close(); m1.close()
+    # Two services starting together on a fresh PINECONE_HOME must create config.json and .env atomically.
+    fresh = Path(tempfile.mkdtemp()) / "home"
+    code = f"import json, sys; sys.path.insert(0, {str(HERE.parent.parent)!r}); from envfile import config_path; p = config_path(['x']); json.loads(p.read_text()); assert (p.parent / '.env').exists()"
+    env = {**os.environ, "PINECONE_HOME": str(fresh)}
+    procs = [subprocess.Popen([sys.executable, "-c", code], env=env, stderr=subprocess.DEVNULL) for _ in range(4)]
+    check("concurrent first start makes valid config.json and .env", all(pr.wait() == 0 for pr in procs) and (fresh / "config.json").exists() and (fresh / ".env").exists())
     print("ALL PASS" if ok else "SOME FAILED"); sys.exit(0 if ok else 1)
 asyncio.run(main())

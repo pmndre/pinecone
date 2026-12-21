@@ -4,7 +4,23 @@
 
 From nothing to a running scheduler, the media server, the menu bar app and a start at login.
 
-## The scheduler
+## The app (easiest)
+
+Each release on GitHub has a self-contained `Pinecone-<version>.dmg`, signed and notarised for Apple silicon
+and Intel (macOS 15 or later). Open it from https://github.com/pmndre/pinecone/releases, drag Pinecone to
+Applications, and open it.
+
+The app bundles the menu bar UI, the scheduler, the media server and a standalone Python runtime. Click
+**Start the scheduler** (or flip the switch at the top) to install the background agents in
+`~/Library/LaunchAgents/` and start both services. The first start makes `~/.pinecone/config.json` and `.env`
+from the examples. Put your paths into `.env` and your models into `config.json`; the scheduler picks up
+changes as you save.
+
+In Settings, switch on "Open at login" if you want the menu bar panel after a restart. See [The app](app.md).
+
+## From source
+
+### The scheduler
 
     python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
     .venv/bin/python scheduler/scheduler.py
@@ -19,9 +35,10 @@ changes up as you save. Then ask for a model by the name you gave it:
 
 To keep it running in the background and start it at login: `launchd/install.sh` (`launchd/install.sh remove` undoes it,
 `launchd/install.sh scheduler` leaves the media server out). The services are installed with the path of the program's
-folder: run it again after moving that folder.
+folder: run it again after moving that folder. If you already installed working launch agents from a checkout,
+`Pinecone.app` leaves them alone and talks to your checkout.
 
-## The media server
+### The media server
 
 Optional. It needs ComfyUI and mlx-audio (or whatever your tools use) installed, and the services `comfy`, `audio` and `voca` in the config; the config a first start gives you has all three.
 
@@ -35,15 +52,13 @@ voice of `speak`, so that tool works before mlx-audio is there. Two things to kn
 
 `launchd/install.sh` starts it together with the scheduler. `curl localhost:8090/health` lists the tools it made.
 
-## The menu bar app
+### Building the app yourself
 
-Each release on GitHub has the app, signed and notarised: open `Pinecone-<version>.dmg` from
-https://github.com/pmndre/pinecone/releases and drag Pinecone to Applications. Or build it yourself:
-
-    menubar/build.sh                                   # needs only the Xcode Command Line Tools
+    menubar/build.sh                                   # self-contained for this Mac when uv is installed
     cp -R menubar/build/Pinecone.app /Applications/
 
-Open it, and in Settings switch on "Open at login". See [The app](app.md).
+Without `uv` (or with `--thin`), `menubar/build.sh` builds only the menu bar app using the Xcode Command Line
+Tools alone.
 
 ## The GPU memory limit
 

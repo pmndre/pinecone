@@ -32,6 +32,7 @@ import os
 import secrets
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -41,7 +42,7 @@ from pathlib import Path
 import re
 
 import psutil
-from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -53,33 +54,70 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
 
 
 _libproc = None
+_REGION_FMT = "<IIIIQIIIIIIIIIIIIIIQQ"  # struct proc_regioninfo (96 bytes)
+_REGION_PATH_INFO = 8                   # PROC_PIDREGIONPATHINFO
+_REGION_PATH_OFFSET = 248               # offsetof(proc_regionwithpathinfo, prp_vip.vip_path)
+_REGION_BUF_SIZE = 2048                 # >= sizeof(proc_regionwithpathinfo) (1272)
+_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+
+def _load_libproc():
+    global _libproc
+    if _libproc is None:
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        _libproc = lib
+    return _libproc
+
+
+def _clean_mapped_file_bytes(lib, pid, seen):
+    """Resident bytes of clean read-only mapped files (e.g. mmap'd weights whose CPU PTEs aged out of RSS)."""
+    buf = ctypes.create_string_buffer(_REGION_BUF_SIZE)
+    addr = 0
+    while True:
+        rc = lib.proc_pidinfo(pid, _REGION_PATH_INFO, addr, buf, _REGION_BUF_SIZE)
+        if rc < _REGION_PATH_OFFSET:
+            break
+        fields = struct.unpack_from(_REGION_FMT, buf.raw, 0)
+        prot, utag, pres, pdirt, objid, raddr, rsize = fields[0], fields[7], fields[8], fields[11], fields[17], fields[19], fields[20]
+        # Skip writable/executable regions (already in phys_footprint or shared code), dirty pages (already in
+        # phys_footprint), VM-tagged allocations, non-resident regions (unfaulted mmaps), and nameless dyld cache.
+        if not (prot & 6) and pdirt == 0 and utag == 0 and pres > 0 and buf.raw[_REGION_PATH_OFFSET] != 0:
+            res = min(pres * _PAGE_SIZE, rsize)
+            if res > seen.get(objid, 0):
+                seen[objid] = res
+        nxt = raddr + rsize
+        if nxt <= addr:
+            break
+        addr = nxt
 
 
 def footprint_gb(pid):
-    """Memory a process and its children really hold (macOS physical footprint, else RSS)."""
-    global _libproc
-    total = 0
+    """Memory a process and its children really hold (macOS physical footprint + resident mapped files, else RSS)."""
+    fp_total = 0
+    rss_total = 0
+    seen_files = {}
     try:
         procs = [psutil.Process(pid)]
         procs += procs[0].children(recursive=True)
     except psutil.Error:
         return None
     for p in procs:
-        size = 0
         if sys.platform == "darwin":
             try:
-                if _libproc is None:
-                    _libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+                lib = _load_libproc()
                 buf = ctypes.create_string_buffer(1024)
-                if _libproc.proc_pid_rusage(p.pid, 2, buf) == 0:  # RUSAGE_INFO_V2: ri_phys_footprint
-                    size = int.from_bytes(buf.raw[72:80], "little")
+                if lib.proc_pid_rusage(p.pid, 2, buf) == 0:  # RUSAGE_INFO_V2: ri_phys_footprint
+                    fp_total += int.from_bytes(buf.raw[72:80], "little")
+                _clean_mapped_file_bytes(lib, p.pid, seen_files)
             except OSError:
                 pass
         try:
-            size = max(size, p.memory_info().rss)
+            rss_total += p.memory_info().rss
         except psutil.Error:
             pass
-        total += size
+    total = max(fp_total + sum(seen_files.values()), rss_total)
     return round(total / 2 ** 30, 1)
 
 
@@ -141,6 +179,69 @@ def write_file(path, text, private=False):
 
 
 LAUNCH_KEYS = ("cmd", "cwd", "port", "health", "start_timeout_s", "keep_cache")
+
+
+USES = ("chat", "embedding", "decision")
+INPUTS = ("text", "image", "audio", "video")
+LEVELS = ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max")  # what a template may take, lowest first
+TEMPLATE_VALUES = ("effort", "enabled", "budget")  # what a chat template argument can be given
+
+
+def check_model(n, c):
+    """A model must say what clients need to use it, as its own entry: what it is for, and for a chat model the tokens
+    one request may use, what it reads and how it thinks. Nothing is guessed from the start command."""
+    def missing(key, what):
+        raise ValueError(f'{n}: "{key}" is missing: {what}. Every model must say what clients need (docs/configuration.md, "What clients are told")')
+    if "use" not in c:
+        missing("use", '"chat", "embedding" or "decision"')
+    if c["use"] not in USES:
+        raise ValueError(f'{n}: "use" must be "chat", "embedding" or "decision"')
+    whole = lambda v: isinstance(v, int) and not isinstance(v, bool)
+    if "context" in c and not (whole(c["context"]) and c["context"] >= 512):
+        raise ValueError(f'{n}: "context" must be a whole number of tokens, at least 512')
+    if "max_output" in c and not (whole(c["max_output"]) and c["max_output"] >= 1):
+        raise ValueError(f'{n}: "max_output" must be a whole number of tokens')
+    if "input" in c and not (isinstance(c["input"], list) and "text" in c["input"] and all(i in INPUTS for i in c["input"])
+                             and len(set(c["input"])) == len(c["input"])):
+        raise ValueError(f'{n}: "input" must be a list of {", ".join(INPUTS)}, with "text" in it')
+    if "thinking" in c:
+        check_thinking(n, c["thinking"])
+    if c["use"] == "chat":
+        for key, what in (("context", "the tokens one request may use (llama.cpp: -c divided by -np)"),
+                          ("input", '["text"], or ["text", "image"] for a model that reads pictures'),
+                          ("thinking", 'false, or {"levels": [...], "via": ...}')):
+            if key not in c:
+                missing(key, what)
+
+
+def check_thinking(n, t):
+    """false: it does not think. true: it thinks and cannot be told how much. Else {"levels", "via"}: the levels it
+    tells apart, and how a request names one: the field "reasoning_effort", or arguments of its chat template."""
+    if isinstance(t, bool):
+        return
+    bad = lambda why: ValueError(f'{n}: "thinking" {why} (docs/configuration.md, "What clients are told")')
+    if not isinstance(t, dict) or set(t) != {"levels", "via"}:
+        raise bad('must be false, true, or {"levels": [...], "via": ...}')
+    lv = t["levels"]
+    if not (isinstance(lv, list) and lv and all(x in LEVELS for x in lv) and len(set(lv)) == len(lv)
+            and any(x not in ("none", "off") for x in lv)):
+        raise bad(f'"levels" must list the levels it tells apart, from {", ".join(LEVELS)}')
+    via = t["via"]
+    if via == "reasoning_effort":
+        return
+    if not (isinstance(via, dict) and via and all(isinstance(k, str) and k and v in TEMPLATE_VALUES for k, v in via.items())
+            and "effort" in via.values()):
+        raise bad('"via" must be "reasoning_effort", or the chat template\'s arguments, each given "effort", "enabled" or '
+                  '"budget", one of them "effort" (for example {"reasoning_effort": "effort"})')
+
+
+def told(cfg):
+    """What clients are told about a model (checked by check_model)."""
+    out = {"use": cfg["use"], "context": cfg.get("context"), "input": cfg.get("input", ["text"]),
+           "thinking": cfg.get("thinking", False)}
+    if out["context"]:
+        out["max_output"] = cfg.get("max_output", min(8192, out["context"] // 2))
+    return out
 
 
 RAM_TOTAL_GB = round(psutil.virtual_memory().total / 2 ** 30, 1)
@@ -226,6 +327,8 @@ def check_config(cfg):
             raise ValueError(f'{n}: "port" must be a whole number')
         if not isinstance(c.get("cmd"), list) or not c["cmd"] or not all(isinstance(a, str) for a in c["cmd"]):
             raise ValueError(f'{n}: "cmd" must be a list of strings')
+        if c.get("type", c.get("kind", "llm")) == "llm":
+            check_model(n, c)
         if c["port"] in ports:
             raise ValueError(f"{n} and {ports[c['port']]} use the same port {c['port']}")
         ports[c["port"]] = n
@@ -264,6 +367,7 @@ class Res:
         self.min_res = cfg.get("min_residency_s", 60)
         self.idle_stop = cfg.get("idle_stop_s")
         self.keep_cache = cfg.get("keep_cache", False)
+        self.told = told(cfg) if self.kind == "llm" else None
 
     def apply(self, cfg):
         """Take a new config. Returns True when part of it has to wait for the next load."""
@@ -799,7 +903,13 @@ class Scheduler:
                 vm = psutil.virtual_memory()
                 self.host.append((round(psutil.cpu_percent(None)), await gpu_percent(), round((vm.total - vm.available) / 2 ** 30, 1)))
                 for r in list(self.res.values()):
-                    r.actual = footprint_gb(r.proc.pid) if r.proc is not None and r.proc.returncode is None else None
+                    proc = r.proc
+                    if proc is None or proc.returncode is not None:
+                        r.actual = None
+                    elif r.actual is None or r.state == "starting" or n % 5 == 0:
+                        val = await asyncio.to_thread(footprint_gb, proc.pid)
+                        if r.proc is proc and proc.returncode is None:
+                            r.actual = val
                 if n % 5 == 0:
                     self.gpu_now = await asyncio.to_thread(self.gpu_limit_now)
                 n += 1
@@ -865,6 +975,7 @@ class Scheduler:
                     "idle_s": int(now - r.last_used) if r.state == "ready" and r.active == 0 else None,
                     "loaded_s": int(now - r.loaded_at) if r.state == "ready" else None,
                     "keep_alive_s": r.keep, "idle_stop_s": r.idle_stop, "draining": r.draining, "error": r.error,
+                    **({"model": r.told} if r.told else {}),
                 } for n, r in self.res.items()},
             "host": {"interval_s": 2, "ram_total_gb": RAM_TOTAL_GB, "cpu_pct": [h[0] for h in self.host],
                      "gpu_pct": [h[1] for h in self.host], "ram_used_gb": [h[2] for h in self.host]},
@@ -991,7 +1102,7 @@ async def proxy(request, r, body, stream):
 async def models(request):
     sched = request.app["sched"]
     data = [{"id": n, "object": "model", "owned_by": "local", "created": 0,
-             "meta": {"title": r.title, "state": r.state, "memory_gb": r.mem}}
+             "meta": {"title": r.title, "state": r.state, "memory_gb": r.mem, **r.told}}
             for n, r in sched.res.items() if r.kind == "llm" and not r.retired]
     return web.json_response({"object": "list", "data": data})
 
@@ -1026,6 +1137,72 @@ async def passthrough(request):
         return err(503, "no language model is loaded right now; send a request to /v1/chat/completions to load one")
     r = max(ready, key=lambda x: x.last_used)
     return await proxy(request, r, await request.read(), False)
+
+
+async def connect(request):
+    """A WebSocket to a service, passed through both ways: for a service that is talked to, not asked (a voice
+    conversation). The service is loaded first and held while the socket is open, as a lease would hold it. The caller's
+    key stays here, like everywhere; pings and pongs go through, so the service measures the caller's real link."""
+    sched = request.app["sched"]
+    who = caller(request)
+    if who is None:
+        return err(401, "Invalid API Key", "authentication_error")
+    name = request.match_info["resource"]
+    r = sched.res.get(name)
+    if not r or r.retired or r.kind != "service":
+        services = [n for n, x in sched.res.items() if x.kind == "service" and not x.retired]
+        return err(404, f"unknown service {name!r}. Services: {', '.join(services)}")
+    down = web.WebSocketResponse(autoping=False, max_msg_size=16 * 1024 * 1024)
+    if not down.can_prepare(request):
+        return err(400, "this route takes a WebSocket")
+    try:
+        run = await wait_for(request, sched, name, f"{request.remote} websocket ({who})")
+    except (ConnectionResetError, asyncio.CancelledError):
+        raise
+    except Exception as e:  # noqa: BLE001
+        return err(503, str(e))
+    try:
+        url = "ws" + r.base[4:] + (request.match_info.get("tail") or "/") + (f"?{request.query_string}" if request.query_string else "")
+        try:  # before the caller's handshake is answered, so a service that will not talk is an HTTP error
+            up = await sched.http.ws_connect(url, autoping=False, max_msg_size=16 * 1024 * 1024)
+        except (ClientError, OSError) as e:
+            return err(502, f"{name} did not take the WebSocket: {e}")
+        async with up:
+            await down.prepare(request)
+
+            async def pump(src, dst):
+                """Passes messages on until src closes; returns its close code and reason, for the other side."""
+                while True:
+                    m = await src.receive()
+                    if m.type == WSMsgType.TEXT:
+                        await dst.send_str(m.data)
+                    elif m.type == WSMsgType.BINARY:
+                        await dst.send_bytes(m.data)
+                    elif m.type == WSMsgType.PING:
+                        await dst.ping(m.data)
+                    elif m.type == WSMsgType.PONG:
+                        await dst.pong(m.data)
+                    elif m.type == WSMsgType.CLOSE:  # 1005, 1006 and 1015 only report, they cannot be sent
+                        return (1000 if m.data in (None, 1005, 1006, 1015) else m.data), (m.extra or "").encode()[:120]
+                    else:  # closed or broken without a close frame
+                        return 1011 if m.type == WSMsgType.ERROR else 1000, b""
+
+            tasks = {asyncio.ensure_future(pump(up, down)): down, asyncio.ensure_future(pump(down, up)): up}
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            for t in done:  # the side that ended says why, and the other side is told
+                code, reason = t.result() if not t.cancelled() and t.exception() is None else (1011, b"")
+                with contextlib.suppress(ConnectionError, RuntimeError):
+                    await tasks[t].close(code=code, message=reason)
+            with contextlib.suppress(ConnectionError, RuntimeError):
+                await down.close()
+        return down
+    finally:
+        sched.release(name, run)
 
 
 async def health(request):
@@ -1181,6 +1358,7 @@ def build(cfg, path=None):
     app.on_cleanup.append(on_cleanup)
     app.router.add_get("/health", health)
     app.router.add_route("*", "/scheduler/{op}", api)
+    app.router.add_get("/scheduler/connect/{resource}{tail:(/.*)?}", connect)
     app.router.add_route("*", "/v1/{tail:.*}", v1)
     app.router.add_route("*", "/{tail:.*}", passthrough)
     return app

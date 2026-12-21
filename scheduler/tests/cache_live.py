@@ -24,7 +24,7 @@ def main():
     home = Path(tempfile.mkdtemp()).resolve()
     (home / "key.txt").write_text("test-key")
     cmd = [server, "-m", model, "-ngl", "99" if gpu else "0", "-c", "16384", "-np", "2", "--host", "127.0.0.1", "--port", "$PORT"]
-    res = lambda port, **more: {"type": "llm", "memory_gb": 60, "keep_alive_s": 2, "min_residency_s": 1, "port": port, "cmd": cmd, **more}
+    res = lambda port, **more: {"type": "llm", "use": "chat", "context": 8192, "input": ["text"], "thinking": False, "memory_gb": 60, "keep_alive_s": 2, "min_residency_s": 1, "port": port, "cmd": cmd, **more}
     (home / "config.json").write_text(json.dumps({"listen": {"host": "127.0.0.1", "port": 18080}, "api_key_file": str(home / "key.txt"), "memory_budget_gb": 100,
                                                   "resources": {"kept": res(18112, keep_cache=True), "plain": res(18113)}}))
     p = subprocess.Popen([sys.executable, str(HERE.parent / "scheduler.py"), str(home / "config.json")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

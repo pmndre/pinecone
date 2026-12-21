@@ -6,15 +6,34 @@ enum Main {
     static func main() {
         // `Pinecone --snapshot out.png [--settings] [--dark]` draws the panel into a picture and quits (for checking the design).
         let a = CommandLine.arguments
-        if let i = a.firstIndex(of: "--icon"), a.count > i + 1 {  // draws the three menu bar icons, enlarged, for checking
-            let big = NSImage(size: NSSize(width: 360, height: 120), flipped: false) { _ in
-                NSColor.white.setFill(); NSRect(x: 0, y: 0, width: 360, height: 120).fill()
-                for (n, s) in [(false, false), (true, false), (true, true)].enumerated() {
-                    menuIcon(on: s.0, working: s.1).draw(in: NSRect(x: 20 + n * 120, y: 20, width: 80, height: 80))
+        if let i = a.firstIndex(of: "--icon"), a.count > i + 1 {  // draws all menu bar icon states (mono + accent, light + dark)
+            let states = BarState.allCases
+            let rows: [(colored: Bool, dark: Bool)] = [(false, false), (false, true), (true, false), (true, true)]
+            let w = states.count * 80 + 20, h = rows.count * 80
+            let big = NSImage(size: NSSize(width: w, height: h), flipped: true) { _ in
+                for (ri, row) in rows.enumerated() {
+                    let y = CGFloat(ri * 80)
+                    (row.dark ? NSColor(srgbRed: 0x13/255, green: 0x15/255, blue: 0x1d/255, alpha: 1)
+                              : NSColor(srgbRed: 0xec/255, green: 0xed/255, blue: 0xe9/255, alpha: 1)).setFill()
+                    NSRect(x: 0, y: y, width: CGFloat(w), height: 80).fill()
+                    for (ci, st) in states.enumerated() {
+                        menuIcon(state: st, colored: row.colored, dark: row.dark)
+                            .draw(in: NSRect(x: CGFloat(ci * 80 + 20), y: y + 16, width: 48, height: 48))
+                    }
                 }
                 return true
             }
             if let tiff = big.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) { try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: a[i + 1])) }
+            return
+        }
+        if a.contains("--pine") {  // `Pinecone --pine` prints what the For pine button copies, and quits
+            Task { @MainActor in
+                let m = Monitor(poll: false)
+                await m.refresh()
+                print(m.pineInstructions ?? "The scheduler did not answer.")
+                exit(m.pineInstructions == nil ? 1 : 0)
+            }
+            NSApplication.shared.run()
             return
         }
         guard let i = a.firstIndex(of: "--snapshot"), a.count > i + 1 else { PineconeApp.main(); return }
@@ -51,25 +70,75 @@ struct PineconeApp: App {
         MenuBarExtra {
             Panel().environmentObject(monitor)
         } label: {
-            // The pmndrs mark. off: faded. working: a dot in its empty corner.
-            Image(nsImage: menuIcon(on: monitor.online, working: monitor.working))
+            Image(nsImage: menuIcon(state: monitor.barState, colored: monitor.iconStyle == "color"))
         }
         .menuBarExtraStyle(.window)
     }
 }
 
-/// The pmndrs logo (github.com/pmndrs/branding, MIT) as a menu bar icon that follows the bar's light or dark look.
-func menuIcon(on: Bool, working: Bool) -> NSImage {
+/// Pinecone's lower-left chevron on the 800 x 800 pmndre grid (U=280, S=240, G=40) with 7 status states.
+/// Monochrome stays a native macOS template image; Accent uses Theme colours only when active or in error.
+func menuIcon(state: BarState, colored: Bool, dark: Bool? = nil) -> NSImage {
     let side: CGFloat = 16
+    let usesColor = colored && (state == .swapping || state == .working || state == .waiting || state == .error)
+    let isTemplate = !usesColor && dark == nil
+    func hex(_ v: UInt32, _ a: CGFloat = 1) -> NSColor {
+        NSColor(srgbRed: CGFloat((v >> 16) & 255) / 255, green: CGFloat((v >> 8) & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: a)
+    }
     let img = NSImage(size: NSSize(width: side, height: side), flipped: true) { _ in
-        let k = side / 800  // the mark sits in an 800 x 800 square of the 2000 x 2000 original, starting at 600, 600
-        func box(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> NSRect { NSRect(x: (x - 600) * k, y: (y - 600) * k, width: w * k, height: h * k) }
-        NSColor.black.withAlphaComponent(on ? 1 : 0.4).setFill()
-        for r in [box(880, 1160, 240, 240), box(880, 880, 240, 240), box(600, 880, 240, 240), box(880, 600, 520, 240), box(1160, 840, 240, 280)] { r.fill() }
-        if working { NSBezierPath(ovalIn: box(630, 630, 180, 180)).fill() }
+        let k = side / 800
+        func cell(_ c: CGFloat, _ r: CGFloat) -> NSRect { NSRect(x: c * 280 * k, y: r * 280 * k, width: 240 * k, height: 240 * k) }
+        func vbar(_ c: CGFloat, _ r: CGFloat) -> NSRect { NSRect(x: c * 280 * k, y: r * 280 * k, width: 240 * k, height: 520 * k) }
+        func drawL(_ color: NSColor) {
+            color.setFill()
+            let p = NSBezierPath()
+            p.move(to: NSPoint(x: 0, y: 280 * k))
+            p.line(to: NSPoint(x: 240 * k, y: 280 * k))
+            p.line(to: NSPoint(x: 240 * k, y: 560 * k))
+            p.line(to: NSPoint(x: 520 * k, y: 560 * k))
+            p.line(to: NSPoint(x: 520 * k, y: 800 * k))
+            p.line(to: NSPoint(x: 0, y: 800 * k))
+            p.close()
+            p.fill()
+        }
+        let isDark = dark ?? (NSAppearance.currentDrawing().bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+        let fg: NSColor = isTemplate ? .black : (isDark ? .white : .black)
+        let brand = hex(isDark ? 0x5de4c7 : 0x1f7a55)
+        let info  = hex(isDark ? 0x89ddff : 0x2a6fc0)
+        let warn  = hex(isDark ? 0xfffac2 : 0xa86a08)
+        let bad   = hex(isDark ? 0xd0679d : 0xc2413a)
+
+        switch state {
+        case .off:
+            drawL(fg.withAlphaComponent(0.33))
+        case .idle:
+            drawL(fg)
+        case .loaded:
+            drawL(fg)
+            fg.withAlphaComponent(0.33).setFill(); cell(1, 1).fill()
+        case .swapping:
+            drawL(fg)
+            fg.withAlphaComponent(0.33).setFill(); cell(1, 1).fill()
+            (usesColor ? info : fg).setFill(); cell(2, 0).fill()
+        case .working:
+            drawL(fg)
+            (usesColor ? brand : fg).setFill(); cell(1, 1).fill()
+        case .waiting:
+            drawL(fg)
+            if usesColor {
+                brand.setFill(); cell(1, 1).fill()
+                warn.setFill(); cell(2, 0).fill()
+            } else {
+                fg.setFill(); cell(1, 1).fill()
+                fg.withAlphaComponent(0.33).setFill(); cell(1, 0).fill(); cell(2, 0).fill()
+            }
+        case .error:
+            drawL(fg)
+            (usesColor ? bad : fg).setFill(); vbar(2, 0).fill(); cell(2, 2).fill()
+        }
         return true
     }
-    img.isTemplate = true
+    img.isTemplate = isTemplate
     return img
 }
 
@@ -550,7 +619,7 @@ struct Overview: View {
             Spacer()
             Text(m.serviceBusy ? (m.online ? "Stopping…" : "Starting…") : (m.online ? (m.working ? "Working" : "On") : "Off"))
                 .foregroundStyle(Theme.mutedFg)
-            if !m.labels.isEmpty {  // starts and stops the scheduler and what belongs to it
+            if m.isLocal && !m.labels.isEmpty {  // starts and stops the scheduler and what belongs to it
                 Toggle("", isOn: Binding(get: { m.online }, set: { on in Task { await m.setServices(running: on) } }))
                     .toggleStyle(PineSwitch()).labelsHidden()
                     .disabled(m.serviceBusy).opacity(m.serviceBusy ? 0.5 : 1)
@@ -597,6 +666,16 @@ struct Overview: View {
                         }
                     } actions: {
                         Button(m.copiedURL == e.url ? "Copied" : "Copy") { m.copy(e.url) }.buttonStyle(Pine(variant: .outline, size: .sm))
+                    }
+                }
+                if let text = m.pineInstructions {  // both addresses at once, as what a pine agent writes into its config
+                    Item(outline: true) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("For pine").foregroundStyle(Theme.mutedFg).lineLimit(1)
+                            Text("Models and media tools, as setup for an agent").foregroundStyle(Theme.foreground).lineLimit(1)
+                        }
+                    } actions: {
+                        Button(m.copiedURL == text ? "Copied" : "Copy") { m.copy(text) }.buttonStyle(Pine(variant: .outline, size: .sm))
                     }
                 }
             }
@@ -1066,6 +1145,9 @@ struct SettingsPane: View {
             }
             field("Appearance", "Light, dark, or what the Mac is set to.") {
                 ToggleGroup(options: [("system", "System"), ("light", "Light"), ("dark", "Dark")], value: $m.appearance)
+            }
+            field("Menu bar icon", "Monochrome, or colour accents when active or in error.") {
+                ToggleGroup(options: [("mono", "Monochrome"), ("color", "Accent")], value: $m.iconStyle)
             }
             if !m.note.isEmpty { Text(m.note).foregroundStyle(Theme.destructive).fixedSize(horizontal: false, vertical: true) }
             if m.isLocal && m.online && !m.showAddress {

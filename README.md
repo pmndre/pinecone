@@ -41,14 +41,22 @@ These are the addresses on the Mac itself. [Clients](docs/clients.md) says how t
 
 ### Start
 
+Get Pinecone from the **[latest release](https://github.com/pmndre/pinecone/releases/latest)**: open
+`Pinecone-<version>.dmg`, drag Pinecone to Applications, and open it. The app is signed and notarised,
+runs on Apple silicon and Intel (macOS 15 or later), and bundles the scheduler, the media server and its
+own Python runtime. Click **Start the scheduler** in the menu bar panel.
+
+Or run from source:
+
 ```bash
 git clone https://github.com/pmndre/pinecone && cd pinecone
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python scheduler/scheduler.py
 ```
 
-The first start makes `~/.pinecone/config.json`. Put your models in, or hand the file and
-[the docs](docs/configuration.md) to your coding agent:
+The first start makes `~/.pinecone/config.json` and `.env`. Put your models in, or hand the file and
+[the docs](docs/configuration.md) to your coding agent. Every model says what clients need to use it
+(`use`, `context`, `input`, `thinking`); the scheduler refuses one that does not:
 
 ```json
 {
@@ -56,9 +64,13 @@ The first start makes `~/.pinecone/config.json`. Put your models in, or hand the
   "resources": {
     "gemma": {
       "title": "Gemma 3 27B",
+      "use": "chat",
+      "context": 32768,
+      "input": ["text"],
+      "thinking": false,
       "memory_gb": 30,
       "port": 8101,
-      "cmd": ["$LLAMA_SERVER", "-m", "$MODELS/gemma-3-27b.gguf", "--port", "$PORT"]
+      "cmd": ["$LLAMA_SERVER", "-m", "$MODELS/gemma-3-27b.gguf", "-c", "32768", "--port", "$PORT"]
     }
   }
 }

@@ -10,14 +10,17 @@ Everything is in `~/.pinecone/logs/`: `scheduler.log`, `media.log`, and one file
 
 ## Starting and stopping
 
-`launchd/install.sh` installs two background services, `dev.pinecone.scheduler` and `dev.pinecone.media-mcp`, which start at login and are restarted if they stop. The switch at the top of the app starts and stops both. By hand:
+Two background services, `dev.pinecone.scheduler` and `dev.pinecone.media-mcp`, start at login and restart if
+they stop. In a bundled `Pinecone.app`, turning the switch at the top on installs them in
+`~/Library/LaunchAgents/` (and updates their paths if you move the app). From a source checkout,
+`launchd/install.sh` installs them instead. The switch at the top of the app starts and stops both. By hand:
 
     launchctl kickstart -k gui/$UID/dev.pinecone.scheduler      # restart; stops every loaded model
     launchd/install.sh remove                                    # stop and remove both
 
 A change to the config needs no restart. A restart is for new program code, a new `listen` address or key
-file, and for the media server's own settings other than `models` and `keep_days`. After moving the program's
-folder, run `launchd/install.sh` again: the services are installed with its path.
+file, and for the media server's own settings other than `models` and `keep_days`. After moving a source
+checkout, run `launchd/install.sh` again: the services are installed with its path.
 
 ## When something is wrong
 
@@ -45,6 +48,7 @@ folder, run `launchd/install.sh` again: the services are installed with its path
 
     .venv/bin/python scheduler/scheduler.py scheduler/tests/config.json &     # stand-in servers, port 18080
     .venv/bin/python scheduler/tests/run.py
+    .venv/bin/python scheduler/tests/connect.py                 # WebSockets to a service, same scheduler
     kill %1                                          # the next ones start their own scheduler, on the same port
     .venv/bin/python scheduler/tests/reload.py
     .venv/bin/python scheduler/tests/cache.py

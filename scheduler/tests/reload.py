@@ -47,6 +47,23 @@ async def main():
             st, tx = await chat(s, "mid"); j = await status(s)
             check("after reloading, mid runs with the new port", st == 200 and j["resources"]["mid"]["pending_restart"] is False)
             with socket.socket() as k: check("new port is the one in use", k.connect_ex(("127.0.0.1", 18107)) == 0)
+            # a model that does not say what clients need is refused, and the old config stays
+            for drop, word in (("use", '"use" is missing'), ("context", '"context" is missing'), ("thinking", '"thinking" is missing')):
+                c3 = json.loads(json.dumps(c)); del c3["resources"]["extra"][drop]
+                save(c3); await asyncio.sleep(2.5)
+                j = await status(s)
+                check(f"a model without {drop} is refused", word in (j["config"]["error"] or "") and "extra" in j["resources"], str(j["config"]["error"])[:90])
+            c3 = json.loads(json.dumps(c)); c3["resources"]["extra"]["input"] = ["image"]
+            save(c3); await asyncio.sleep(2.5)
+            check("input without text is refused", '"input"' in ((await status(s))["config"]["error"] or ""))
+            for bad in (["low", "high"], {"levels": ["low"], "via": "enable_thinking"}, {"levels": ["none"], "via": "reasoning_effort"},
+                        {"levels": ["low"], "via": {"enable_thinking": "enabled"}}):
+                c3 = json.loads(json.dumps(c)); c3["resources"]["extra"]["thinking"] = bad
+                save(c3); await asyncio.sleep(2.5)
+                check(f"thinking {json.dumps(bad)} is refused", '"thinking"' in ((await status(s))["config"]["error"] or ""))
+            c3 = json.loads(json.dumps(c)); c3["resources"]["extra"] = {"type": "llm", "use": "embedding", "memory_gb": 1, "port": 18106, "cmd": c["resources"]["extra"]["cmd"]}
+            save(c3); await asyncio.sleep(2.5)
+            check("an embedding model needs no context", (await status(s))["config"]["error"] is None)
             # broken file: old config stays
             save(raw='{"resources": '); await asyncio.sleep(2.5)
             j = await status(s)

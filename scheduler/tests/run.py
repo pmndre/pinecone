@@ -18,6 +18,11 @@ async def main():
         async with s.get(B+"/v1/models") as r: check("no key is refused", r.status==401)
         async with s.get(B+"/health") as r: check("health is open", r.status==200)
         async with s.get(B+"/v1/models",headers=H) as r: check("models lists only llms", [m["id"] for m in (await r.json())["data"]]==["big","mid","small","broken"])
+        async with s.get(B+"/scheduler/status",headers=H) as r: res=(await r.json())["resources"]
+        check("clients are told what a model is for", res["mid"]["model"]=={"use":"chat","context":4096,"input":["text","image"],"thinking":{"levels":["none","low","medium","high"],"via":"reasoning_effort"},"max_output":1000}
+              and res["big"]["model"]["max_output"]==4096 and res["broken"]["model"]["use"]=="embedding" and "model" not in res["svc"], str(res["mid"].get("model")))
+        async with s.get(B+"/v1/models",headers=H) as r: meta={m["id"]:m["meta"] for m in (await r.json())["data"]}
+        check("and so is a client with a token", meta["small"]["context"]==4096 and meta["small"]["thinking"]["via"]=={"enable_thinking":"enabled","reasoning_effort":"effort"})
         st,tx,_=await chat(s,"nope"); check("unknown model is 404", st==404)
         st,tx,_=await chat(s,"broken"); check("failed start reports 503", st==503, tx[:80])
         st,tx,_=await chat(s,"mid"); check("mid loads on demand", st==200 and '"mid"' in tx)
