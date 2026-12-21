@@ -1,9 +1,8 @@
-<h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
-    <img src="docs/images/logo-light.svg" alt="pinecone" width="560">
-  </picture>
-</h1>
+<p align="center">
+  <img src="docs/images/icon.png" alt="Pinecone" width="128">
+</p>
+
+<h1 align="center">Pinecone</h1>
 
 Run more local AI than fits into your Mac's memory at once.
 

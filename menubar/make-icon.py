@@ -127,7 +127,9 @@ def main():
     pngs = {sz: render_tile(sz) for sz in sorted({sz for _, sz in ICNS_ENTRIES})}
     out = here / "icon.icns"
     out.write_bytes(encode_icns(pngs))
-    print(f"wrote {out} ({out.stat().st_size} bytes)")
+    readme_icon = here.parent / "docs" / "images" / "icon.png"
+    readme_icon.write_bytes(pngs[512])
+    print(f"wrote {out} ({out.stat().st_size} bytes) and {readme_icon} ({readme_icon.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":
