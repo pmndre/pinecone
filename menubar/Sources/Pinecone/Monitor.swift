@@ -41,6 +41,8 @@ func number(_ s: String) -> Double? { Double(s.trimmingCharacters(in: .whitespac
 struct TokenInfo: Decodable, Identifiable { let id: String; let name: String; let last_used_ago_s: Int? }
 struct TokenList: Decodable { let tokens: [TokenInfo] }
 
+enum BarState: CaseIterable { case off, idle, loaded, swapping, working, waiting, error }
+
 struct Status: Decodable {
     let admin: Bool?
     let config: ConfigInfo?
@@ -83,6 +85,10 @@ final class Monitor: ObservableObject {
     /// The look of the panel: "system", "light" or "dark". It is this app's own, kept with the address above.
     @Published var appearance = UserDefaults.standard.string(forKey: "appearance") ?? "system" {
         didSet { UserDefaults.standard.set(appearance, forKey: "appearance"); applyAppearance() }
+    }
+    /// The menu bar icon: "mono" (template, default) or "color" (pmndre accents when active or in error).
+    @Published var iconStyle = UserDefaults.standard.string(forKey: "iconStyle") ?? "mono" {
+        didSet { UserDefaults.standard.set(iconStyle, forKey: "iconStyle") }
     }
 
     @Published var status: Status?
@@ -186,6 +192,20 @@ final class Monitor: ObservableObject {
 
     var hasKeychainKey: Bool { !keychainKey.isEmpty }
     var working: Bool { status?.resources.values.contains { $0.active > 0 || $0.state == "starting" || $0.state == "stopping" } ?? false }
+    var barState: BarState {
+        if unauthorized { return .error }
+        guard online, let s = status else { return .off }
+        let hasError = s.config?.error != nil
+            || s.gpu_limit?.error != nil
+            || s.resources.values.contains { $0.error != nil }
+            || (s.endpoints ?? []).contains { !($0.tool_errors ?? [:]).isEmpty }
+        if hasError { return .error }
+        if !s.queue.isEmpty { return .waiting }
+        if s.resources.values.contains(where: { $0.state == "starting" || $0.state == "stopping" || $0.draining }) { return .swapping }
+        if s.resources.values.contains(where: { $0.active > 0 }) { return .working }
+        if s.resources.values.contains(where: { $0.state == "ready" }) || s.in_memory_gb > 0 { return .loaded }
+        return .idle
+    }
     var resources: [Resource] {
         (status?.resources ?? [:]).map { var r = $0.value; r.name = $0.key; return r }
             .sorted { ($0.kind, $0.name) < ($1.kind, $1.name) }
@@ -525,26 +545,113 @@ final class Monitor: ObservableObject {
         await refresh()
     }
 
+    /// The scheduler, media server and Python runtime bundled inside Pinecone.app, when present.
+    nonisolated private static func bundledService(for label: String) -> (python: String, script: String, log: String)? {
+        #if arch(arm64)
+        let arch = "arm64"
+        #elseif arch(x86_64)
+        let arch = "x86_64"
+        #else
+        return nil
+        #endif
+        let spec: (script: String, log: String)? = switch label {
+        case "dev.pinecone.scheduler": ("scheduler/scheduler.py", "scheduler.log")
+        case "dev.pinecone.media-mcp": ("media_mcp/server.py", "media.log")
+        default: nil
+        }
+        guard let spec else { return nil }
+        let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
+        let python = contents.appendingPathComponent("Resources/runtime/\(arch)/bin/python3").path
+        let script = contents.appendingPathComponent("Resources/backend/\(spec.script)").path
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: python), fm.fileExists(atPath: script) else { return nil }
+        return (python, script, spec.log)
+    }
+
+    /// Write a LaunchAgent plist for a bundled service when none is installed, when the old one points to a
+    /// missing checkout or app, or when Pinecone.app was moved. An existing working checkout from launchd/install.sh
+    /// is left alone. Returns true when the plist file was written or updated.
+    nonisolated private static func ensureLaunchAgent(label: String, plistPath: String) -> Bool {
+        guard let bundled = bundledService(for: label) else { return false }
+        let fm = FileManager.default
+        let envHome = ProcessInfo.processInfo.environment["PINECONE_HOME"]
+        let homeDir = (envHome?.isEmpty == false ? envHome! : nil) ?? (NSHomeDirectory() + "/.pinecone")
+        let logsDir = homeDir + "/logs"
+        let wantedArgs = [bundled.python, "-B", "-s", bundled.script]
+
+        if let data = fm.contents(atPath: plistPath),
+           let dict = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
+           let args = dict["ProgramArguments"] as? [String], let exe = args.first, let script = args.last {
+            let valid = fm.isExecutableFile(atPath: exe) && fm.fileExists(atPath: script)
+            let fromApp = exe.contains(".app/Contents/")
+            let sameHome = (dict["WorkingDirectory"] as? String) == homeDir
+            if valid && (!fromApp || (args == wantedArgs && sameHome)) {
+                try? fm.createDirectory(atPath: logsDir, withIntermediateDirectories: true)
+                return false
+            }
+        }
+
+        try? fm.createDirectory(atPath: (plistPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: logsDir, withIntermediateDirectories: true)
+        var envVars = ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"]
+        if let envHome, !envHome.isEmpty { envVars["PINECONE_HOME"] = envHome }
+        let plist: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": wantedArgs,
+            "WorkingDirectory": homeDir,
+            "RunAtLoad": true,
+            "KeepAlive": true,
+            "ThrottleInterval": 15,
+            "ProcessType": "Interactive",
+            "StandardOutPath": logsDir + "/" + bundled.log,
+            "StandardErrorPath": logsDir + "/" + bundled.log,
+            "EnvironmentVariables": envVars,
+        ]
+        guard let out = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) else { return false }
+        do {
+            try out.write(to: URL(fileURLWithPath: plistPath), options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    nonisolated private static func launchctl(_ args: [String]) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run(); p.waitUntilExit(); return p.terminationStatus } catch { return -1 }
+    }
+
     /// Start or stop the launchd services (see serviceLabels).
     func setServices(running: Bool) async {
+        guard isLocal else { return }
         serviceBusy = true
+        if running { found = nil }
         let uid = getuid()
         let labels = self.labels
         await Task.detached {
             for label in labels {
                 let plist = NSHomeDirectory() + "/Library/LaunchAgents/\(label).plist"
-                let args = running ? ["bootstrap", "gui/\(uid)", plist] : ["bootout", "gui/\(uid)/\(label)"]
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-                p.arguments = args
-                p.standardOutput = FileHandle.nullDevice
-                p.standardError = FileHandle.nullDevice
-                try? p.run()
-                p.waitUntilExit()
+                if running {
+                    let rewrote = Self.ensureLaunchAgent(label: label, plistPath: plist)
+                    if rewrote { _ = Self.launchctl(["bootout", "gui/\(uid)/\(label)"]) }
+                    if Self.launchctl(["bootstrap", "gui/\(uid)", plist]) != 0 {
+                        _ = Self.launchctl(["kickstart", "-k", "gui/\(uid)/\(label)"])
+                    }
+                } else {
+                    _ = Self.launchctl(["bootout", "gui/\(uid)/\(label)"])
+                }
             }
         }.value
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
-        await refresh()
+        let attempts = running ? 20 : 10
+        for _ in 0..<attempts {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            await refresh()
+            if online == running { break }
+        }
         serviceBusy = false
     }
 }

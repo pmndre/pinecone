@@ -17,6 +17,22 @@ from pathlib import Path
 SOURCE = Path(__file__).resolve().parent
 
 
+def _copy_if_missing(src, dst):
+    """Copy src to dst without overwriting or exposing a half-written file to a second service starting beside us."""
+    if dst.exists():
+        return False
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    try:
+        shutil.copyfile(src, tmp)
+        try:
+            os.link(tmp, dst)
+            return True
+        except FileExistsError:
+            return False
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def config_path(argv):
     """The config file to use: the one named on the command line, else the user's. Makes the user's on first start."""
     if len(argv) > 1:
@@ -25,11 +41,11 @@ def config_path(argv):
     path = home / "config.json"
     if not path.exists():
         home.mkdir(parents=True, exist_ok=True)
-        shutil.copy(SOURCE / "config.example.json", path)
-        if not (home / ".env").exists():
-            shutil.copy(SOURCE / ".env.example", home / ".env")
-        print(f"First start: made {path} and {home / '.env'} from the examples. Put your own paths and models in.",
-              file=sys.stderr, flush=True)
+        made_env = _copy_if_missing(SOURCE / ".env.example", home / ".env")
+        made_cfg = _copy_if_missing(SOURCE / "config.example.json", path)
+        if made_cfg or made_env:
+            print(f"First start: made {path} and {home / '.env'} from the examples. Put your own paths and models in.",
+                  file=sys.stderr, flush=True)
     return path
 
 VAR = re.compile(r"\$(?:\$|\{(\w+)\}|(\w+))")

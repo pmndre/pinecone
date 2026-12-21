@@ -41,11 +41,12 @@ These are the addresses on the Mac itself. [Clients](docs/clients.md) says how t
 
 ### Start
 
-Get the menu bar app from the **[latest release](https://github.com/pmndre/pinecone/releases/latest)**: open
-`Pinecone-<version>.dmg` and drag Pinecone to Applications. It is signed and notarised, runs on Apple silicon and
-Intel, and needs macOS 15.
+Get Pinecone from the **[latest release](https://github.com/pmndre/pinecone/releases/latest)**: open
+`Pinecone-<version>.dmg`, drag Pinecone to Applications, and open it. The app is signed and notarised,
+runs on Apple silicon and Intel (macOS 15 or later), and bundles the scheduler, the media server and its
+own Python runtime. Click **Start the scheduler** in the menu bar panel.
 
-The app shows and controls the scheduler, which is not part of it. Install the scheduler from this repository:
+Or run from source:
 
 ```bash
 git clone https://github.com/pmndre/pinecone && cd pinecone
@@ -53,7 +54,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python scheduler/scheduler.py
 ```
 
-The first start makes `~/.pinecone/config.json`. Put your models in, or hand the file and
+The first start makes `~/.pinecone/config.json` and `.env`. Put your models in, or hand the file and
 [the docs](docs/configuration.md) to your coding agent. Every model says what clients need to use it
 (`use`, `context`, `input`, `thinking`); the scheduler refuses one that does not:
 

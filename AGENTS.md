@@ -20,7 +20,7 @@ model or one service goes into this repository.
 | `media_mcp/tests/` | `tools.py` checks the tools of the example config without any service; `call.py` calls one tool of a running server. |
 | `envfile.py` | Shared by both services: where the user's folder is, the first-start copy, `$NAME` variables, writing config. |
 | `config.example.json`, `.env.example` | What a new user's `~/.pinecone/` starts with, including the tools that ship. |
-| `menubar/` | The menu bar app: `Sources/Pinecone/App.swift` (views, and the parts they are made of), `Monitor.swift` (state, requests), `build.sh` (this Mac), `pack.sh` (a signed, notarised disk image). |
+| `menubar/` | The menu bar app: `Sources/Pinecone/App.swift` (views, menu bar icon, and the parts they are made of), `Monitor.swift` (state, requests, bundled LaunchAgent setup), `make-icon.py` and `icon.icns` (macOS app icon), `bundle-backend.sh` (bundles the scheduler, media server and standalone Python runtimes), `python.entitlements`, `build.sh` (this Mac), `pack.sh` (a signed, notarised self-contained disk image). |
 | `.github/workflows/release.yml` | Every push to `main`: tests, the next version, a GitHub release with the app attached. |
 | `launchd/` | Templates and `install.sh` for running the two services at login. |
 | `docs/` | The documentation, one page for each subject, and `images/` for the pictures in it. |
